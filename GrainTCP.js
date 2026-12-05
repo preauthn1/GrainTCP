@@ -1,4 +1,4 @@
-const CFG = { id: '2523c510-9ff0-415b-9582-93949bfae7e3', chunk: 64 * 1024, dnPack: 32 * 1024, dnTail: 512, dnQr: 4, upPack: 20 * 1024, maxED: 8 * 1024, concur: 4, proxyIP: '' };
+const CFG = { id: '2523c510-9ff0-415b-9582-93949bfae7e3', chunk: 64 * 1024, dnPack: 32 * 1024, dnTail: 512, dnDirect: 8 * 1024, dnHigh: 2 * 1024 * 1024, dnLow: 512 * 1024, upPack: 20 * 1024, maxED: 8 * 1024, concur: 4, proxyIP: '', tls: 1 };
 export default { fetch: (req, env = {}) => req.headers.get('Upgrade')?.toLowerCase() === 'websocket' ? ws(req, env) : new Response('GrainTCP ready') }; const hex = c => (c > 64 ? c + 9 : c) & 0xF;
 const idB = new Uint8Array(16), dec = new TextDecoder(); for (let i = 0, p = 0, c, h; i < 16; i++) { c = CFG.id.charCodeAt(p++); c === 45 && (c = CFG.id.charCodeAt(p++)); h = hex(c); c = CFG.id.charCodeAt(p++); c === 45 && (c = CFG.id.charCodeAt(p++)); idB[i] = h << 4 | hex(c); }
 const [I0, I1, I2, I3, I4, I5, I6, I7, I8, I9, I10, I11, I12, I13, I14, I15] = idB;
@@ -21,25 +21,37 @@ const mkK = (cap, cpy = 0) => { let q = [], h = 0, b = 0, buf = null;
     trim(); const u = out.subarray(0, n); return [cpy ? u.slice() : u, 1]; };
   return { e, get b() { return b; }, clear, take, sow, pack }; };
 const mkQ = cap => { const k = mkK(cap); return { get empty() { return k.e(); }, clear: k.clear, sow: k.sow, bundle: d => k.pack(d) }; };
-const mkDn = w => { const cap = CFG.dnPack, tail = CFG.dnTail, low = Math.max(4096, tail * 12), k = mkK(cap, 1); let tp = 0, gen = 0, qk = 0, qr = 0;
-  const reap = () => { tp && clearTimeout(tp); tp = 0; qr = 0; for (;;) { const [u] = k.pack(); if (!u) break; w.send(u); } };
-  const ripen = () => { if (k.e() || tp) return; if (k.b >= cap || cap - k.b < tail) return reap(); tp = setTimeout(() => {
-    tp = 0; if (k.e()) return; if (k.b >= cap || cap - k.b < tail) return reap();
-    if (qr < CFG.dnQr && (gen !== qk || k.b < low)) { qr++; qk = gen; return ripen(); } reap(); }, 1); };
-  return { send(u) { let o = 0, n = u?.byteLength || 0; if (!n) return; while (o < n) { const m = Math.min(cap - k.b, n - o); if (!m) { reap(); continue; }
-      k.sow(o || m !== n ? u.subarray(o, o + m) : u); gen++; o += m; if (k.b >= cap || cap - k.b < tail) reap(); else ripen(); } }, reap }; };
-const mill = async (rd, w) => { let r, byob = 1; try { r = rd.getReader({ mode: 'byob' }); } catch { r = rd.getReader(); byob = 0; } const tx = mkDn(w); let buf = new ArrayBuffer(CFG.chunk);
-  try { for (;;) { const x = byob ? await r.read(new Uint8Array(buf, 0, CFG.chunk)) : await r.read(), { done, value: v } = x; if (done) break; if (!v?.byteLength) continue; if (v.byteLength >= (CFG.chunk >> 1)) tx.reap(), w.send(v), buf = new ArrayBuffer(CFG.chunk); else tx.send(v.slice()), byob && (buf = v.buffer.byteLength >= CFG.chunk ? v.buffer : new ArrayBuffer(CFG.chunk)); } tx.reap(); } catch {} finally { try { tx.reap(); } catch {} try { r.releaseLock(); } catch {} } };
+// TLS 记录跟踪：只在客户端首包是 ClientHello、且服务端回的是合法 TLS 记录时启用；
+// readAtLeast 只索要“当前记录剩余字节”，这些字节服务端必然会发，不会把小回包憋住。
+const mkTls = () => { let st = CFG.tls ? 2 : 0, need = 0, hb = 0, h3 = 0;
+  return { get on() { return st === 1; }, up(u) { st === 2 && u.byteLength && (st = u[0] === 22 && u[1] === 3 ? 1 : 0); },
+    min() { return st !== 1 ? 1 : need || (hb ? 5 - hb : 1); },
+    feed(v) { if (st === 2) st = 0; if (st !== 1) return; for (let i = 0, n = v.length; i < n;) { if (need) { const t = Math.min(need, n - i); need -= t; i += t; continue; }
+      const c = v[i++]; if (hb === 0) { if (c < 20 || c > 24) return void (st = 0); hb = 1; } else if (hb === 1) { if (c !== 3) return void (st = 0); hb = 2; }
+      else if (hb === 2) { if (c > 4) return void (st = 0); hb = 3; } else if (hb === 3) { h3 = c; hb = 4; } else { const l = h3 << 8 | c; if (l > 18432) return void (st = 0); need = l; hb = 0; } } } }; };
+// 下行：读块直接拷进一个复用的聚合缓冲（一次拷贝），大块直接 send；WebSocket.send 在调用时同步拷贝，
+// 所以聚合缓冲和读缓冲都可以立即复用，不再 slice / 新分配。
+const mill = async (rd, w, tls) => { let r, byob = 1; try { r = rd.getReader({ mode: 'byob' }); } catch { r = rd.getReader(); byob = 0; }
+  const ral = byob && typeof r.readAtLeast === 'function', cap = CFG.dnPack, tail = CFG.dnTail, big = CFG.dnDirect, acc = new Uint8Array(cap); let fill = 0, tp = 0, buf = new ArrayBuffer(CFG.chunk);
+  const reap = () => { tp && (clearTimeout(tp), tp = 0); fill && (w.send(acc.subarray(0, fill)), fill = 0); };
+  try { for (;;) { const min = tls.min(), view = byob ? new Uint8Array(buf, 0, CFG.chunk) : null;
+      const { done, value: v } = !byob ? await r.read() : ral && min > 1 ? await r.readAtLeast(Math.min(min, CFG.chunk), view) : await r.read(view);
+      const n = v?.byteLength || 0; if (n) { byob && (buf = v.buffer); tls.feed(v);
+        if (n >= big) { reap(); w.send(v); } else { fill + n > cap && reap(); acc.set(v, fill); fill += n; cap - fill < tail ? reap() : tp ||= setTimeout(reap, 0); } }
+      if (done) break;
+      // 背压：WebSocket.send 没有回压信号，但 bufferedAmount 可用（线上实测会随 send 增长、随发送回落）。
+      // 超过高水位就暂停读 socket，避免整条流把队列堆满后被 exceededMemory 杀掉，也不再为排队数据空耗 CPU。
+      if (w.bufferedAmount > CFG.dnHigh) { reap(); while (w.bufferedAmount > CFG.dnLow && w.readyState === 1) await new Promise(res => setTimeout(res, 5)); } } } catch {} finally { try { reap(); } catch {} try { r.releaseLock(); } catch {} } };
 const ws = async (req, env) => {
   const [client, server] = Object.values(new WebSocketPair()); server.accept({ allowHalfOpen: true }); server.binaryType = 'arraybuffer'; const fetcher = req.fetcher, rawProxy = env.PROXYIP || CFG.proxyIP;
   const edStr = req.headers.get('sec-websocket-protocol'); const ed = edStr && edStr.length <= CFG.maxED * 4 / 3 + 4 ? /** @type {*} */ (Uint8Array).fromBase64(edStr, { alphabet: 'base64url' }) : null; let curW = null, sock = null, closed = false, busy = false;
-  const uq = mkQ(CFG.upPack);
+  const uq = mkQ(CFG.upPack), tls = mkTls();
   const wither = () => { if (closed) return; closed = true; uq.clear(); try { curW?.releaseLock(); } catch {} try { sock?.close(); } catch {} try { server.close(); } catch {} };
   const toU8 = d => d instanceof Uint8Array ? d : ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : new Uint8Array(d);
   const sow = d => { const u = toU8(d), n = u.byteLength; if (!n) return 1; if (uq.sow(u)) return 1; wither(); return 0; };
   const thresh = async () => { if (busy || closed) return; busy = true; try { for (;;) {
-    if (closed) break; if (!sock) { const [d] = uq.bundle(); if (!d) break; const r = relay(d); if (!r) throw wither(); server.send(new Uint8Array([d[0], 0])); const host = addr(r.addrType, r.targetAddrBytes), port = r.port, payload = d.subarray(r.dataOffset); sock = await dial(fetcher, host, port, rawProxy); if (!sock) throw wither(); curW = sock.writable.getWriter(); const [first] = uq.bundle(payload); first?.byteLength && await curW.write(first); mill(sock.readable, server).finally(() => wither()); continue; }
-    const [d] = uq.bundle(); if (!d) break; await curW.write(d);
+    if (closed) break; if (!sock) { const [d] = uq.bundle(); if (!d) break; const r = relay(d); if (!r) throw wither(); server.send(new Uint8Array([d[0], 0])); const host = addr(r.addrType, r.targetAddrBytes), port = r.port, payload = d.subarray(r.dataOffset); sock = await dial(fetcher, host, port, rawProxy); if (!sock) throw wither(); curW = sock.writable.getWriter(); const [first] = uq.bundle(payload); first?.byteLength && (tls.up(first), await curW.write(first)); mill(sock.readable, server, tls).finally(() => wither()); continue; }
+    const [d] = uq.bundle(); if (!d) break; tls.up(d); await curW.write(d);
   } } catch { wither(); } finally { busy = false; !uq.empty && !closed && thresh(); } };
   if (ed && sow(ed)) thresh();
   server.addEventListener('message', e => { closed || (sow(e.data) && thresh()); });
