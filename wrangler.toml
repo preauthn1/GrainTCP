@@ -7,6 +7,13 @@ keep_vars = true
 [vars]
 PROXYIP = "nrt.proxyip.cmliussss.net:443,proxyip.cmliussss.net:443"
 
+[durable_objects]
+bindings = [{ name = "RELAY", class_name = "GrainRelay" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GrainRelay"]
+
 [[routes]]
 pattern = "grain.example.com"
 custom_domain = true

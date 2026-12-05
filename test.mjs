@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
 const src = fs.readFileSync(new URL('./GrainTCP.js', import.meta.url), 'utf8')
-  .replace(/^export default[^;]+;/m, '')
+  .replace(/^import .*$/m, '').replace(/^export class /m, 'class ').replace(/^export default[^;]+;/m, '')
   .replace(/const CFG =/, 'globalThis.CFG =')
   + '\nglobalThis.__test={proxyList,dial,addr};';
 const ctx={console,TextDecoder,TextEncoder,Uint8Array,ArrayBuffer,Promise,setTimeout,clearTimeout};

@@ -1,5 +1,9 @@
 const CFG = { id: '2523c510-9ff0-415b-9582-93949bfae7e3', chunk: 64 * 1024, dnPack: 32 * 1024, dnTail: 512, dnDirect: 8 * 1024, dnHigh: 2 * 1024 * 1024, dnLow: 512 * 1024, upPack: 20 * 1024, maxED: 8 * 1024, concur: 4, proxyIP: '', tls: 1 };
-export default { fetch: (req, env = {}) => req.headers.get('Upgrade')?.toLowerCase() === 'websocket' ? ws(req, env) : new Response('GrainTCP ready') }; const hex = c => (c > 64 ? c + 9 : c) & 0xF;
+import { connect as sockConnect } from 'cloudflare:sockets';
+// 免费计划下单个 Worker 调用的 CPU 预算会被大流量耗尽（exceededCpu → 断流）。绑定 RELAY 时把 WebSocket 交给按 colo 共享的
+// Durable Object：DO 每条入站消息/请求都把 CPU 预算重置为 30s，Worker 只透传 101 响应，不再参与逐帧转发。
+export class GrainRelay { constructor(state, env) { this.env = env; } fetch(req) { return ws(req, this.env, { connect: sockConnect }); } }
+export default { fetch: (req, env = {}) => req.headers.get('Upgrade')?.toLowerCase() === 'websocket' ? (env.RELAY ? env.RELAY.get(env.RELAY.idFromName('colo:' + (req.cf?.colo || 'x'))).fetch(req) : ws(req, env)) : new Response('GrainTCP ready') }; const hex = c => (c > 64 ? c + 9 : c) & 0xF;
 const idB = new Uint8Array(16), dec = new TextDecoder(); for (let i = 0, p = 0, c, h; i < 16; i++) { c = CFG.id.charCodeAt(p++); c === 45 && (c = CFG.id.charCodeAt(p++)); h = hex(c); c = CFG.id.charCodeAt(p++); c === 45 && (c = CFG.id.charCodeAt(p++)); idB[i] = h << 4 | hex(c); }
 const [I0, I1, I2, I3, I4, I5, I6, I7, I8, I9, I10, I11, I12, I13, I14, I15] = idB;
 const matchID = c => c[1] === I0 && c[2] === I1 && c[3] === I2 && c[4] === I3 && c[5] === I4 && c[6] === I5 && c[7] === I6 && c[8] === I7 && c[9] === I8 && c[10] === I9 && c[11] === I10 && c[12] === I11 && c[13] === I12 && c[14] === I13 && c[15] === I14 && c[16] === I15;
@@ -42,8 +46,8 @@ const mill = async (rd, w, tls) => { let r, byob = 1; try { r = rd.getReader({ m
       // 背压：WebSocket.send 没有回压信号，但 bufferedAmount 可用（线上实测会随 send 增长、随发送回落）。
       // 超过高水位就暂停读 socket，避免整条流把队列堆满后被 exceededMemory 杀掉，也不再为排队数据空耗 CPU。
       if (w.bufferedAmount > CFG.dnHigh) { reap(); while (w.bufferedAmount > CFG.dnLow && w.readyState === 1) await new Promise(res => setTimeout(res, 5)); } } } catch {} finally { try { reap(); } catch {} try { r.releaseLock(); } catch {} } };
-const ws = async (req, env) => {
-  const [client, server] = Object.values(new WebSocketPair()); server.accept({ allowHalfOpen: true }); server.binaryType = 'arraybuffer'; const fetcher = req.fetcher, rawProxy = env.PROXYIP || CFG.proxyIP;
+const ws = async (req, env, out) => {
+  const [client, server] = Object.values(new WebSocketPair()); server.accept({ allowHalfOpen: true }); server.binaryType = 'arraybuffer'; const fetcher = out || req.fetcher, rawProxy = env.PROXYIP || CFG.proxyIP;
   const edStr = req.headers.get('sec-websocket-protocol'); const ed = edStr && edStr.length <= CFG.maxED * 4 / 3 + 4 ? /** @type {*} */ (Uint8Array).fromBase64(edStr, { alphabet: 'base64url' }) : null; let curW = null, sock = null, closed = false, busy = false;
   const uq = mkQ(CFG.upPack), tls = mkTls();
   const wither = () => { if (closed) return; closed = true; uq.clear(); try { curW?.releaseLock(); } catch {} try { sock?.close(); } catch {} try { server.close(); } catch {} };

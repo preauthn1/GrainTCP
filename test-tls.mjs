@@ -1,6 +1,6 @@
 // TLS 记录跟踪器回归：readAtLeast 请求的最小字节数永远不能越过当前记录边界
 import fs from 'node:fs'; import vm from 'node:vm'; import assert from 'node:assert/strict';
-const src = fs.readFileSync(new URL('./GrainTCP.js', import.meta.url), 'utf8').replace(/^export default[^;]+;/m, '').replace(/const CFG =/, 'globalThis.CFG =') + '\nglobalThis.__t={mkTls};';
+const src = fs.readFileSync(new URL('./GrainTCP.js', import.meta.url), 'utf8').replace(/^import .*$/m, '').replace(/^export class /m, 'class ').replace(/^export default[^;]+;/m, '').replace(/const CFG =/, 'globalThis.CFG =') + '\nglobalThis.__t={mkTls};';
 const ctx = { TextDecoder, Uint8Array, ArrayBuffer, Promise, setTimeout, clearTimeout }; vm.createContext(ctx); vm.runInContext(src, ctx); const { mkTls } = ctx.__t;
 let seed = 7; const rnd = n => (seed = (seed * 1103515245 + 12345) >>> 0) % n;
 for (let iter = 0; iter < 300; iter++) {
